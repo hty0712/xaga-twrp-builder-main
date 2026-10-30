@@ -1,0 +1,21 @@
+[
+    {
+        "TWRP": {
+            "Manifest": "https://github.com/TWRP-Test/platform_manifest_twrp_aosp.git",
+            "Branch": "twrp-16.0"
+        },
+        "Device": {
+            "Repo": "https://github.com/hty0712/xaga_twrp16",
+            "Branch": "16",
+            "Location": "device/xiaomi/xaga",
+            "SourceLocation": "device/xiaomi/xaga",
+            "DeviceName": "xaga",
+            "Makefile": "twrp_xaga",
+            "LunchTarget": "twrp_xaga-bp2a-eng",
+            "BootPartition": "vendorboot",
+            "PatchScript": "",
+            "BoardShippingApiLevel": "",
+            "ExtraFixes": ""
+        }
+    }
+]

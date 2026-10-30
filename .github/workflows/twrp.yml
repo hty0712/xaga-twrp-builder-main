@@ -1,0 +1,488 @@
+name: Build TWRPs
+
+on:
+  push:
+    paths:
+      - ".github/workflows/twrp.yml"
+      - "TWRP/configs/*.config.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  Read-configuration:
+    name: ®️ Parse *.config.json
+    runs-on: ubuntu-latest
+    outputs:
+      CONFIGS: ${{ steps.generate-matrix.outputs.CONFIGS }}
+      BUILD_DATE: ${{ steps.generate-builddate.outputs.BUILDDATE }}
+    steps:
+      - name: 🔴 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🟠 Generate Matrix
+        id: generate-matrix
+        run: |
+          echo "CONFIGS<<EOF" >> $GITHUB_OUTPUT
+          jq -s '[.[][]]' TWRP/configs/*.config.json >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: 🟡 Set builddate
+        id: generate-builddate
+        run: echo "BUILDDATE=$(date +'%Y%m%d')" >> $GITHUB_OUTPUT
+
+  Build-TWRP:
+    name: ©️ Build ${{ matrix.CONFIG.Device.DeviceName }}
+    runs-on: ubuntu-latest
+    needs:
+      - Read-configuration
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        CONFIG: ${{ fromJSON(needs.Read-configuration.outputs.CONFIGS) }}
+    env:
+      WORKSPACE: ${{ github.workspace }}
+      BUILD_DATE: ${{ needs.Read-configuration.outputs.BUILD_DATE }}
+
+      # Source layout
+      SRC_ROOT: ${{ github.workspace }}/src
+      TREE_ROOT: ${{ github.workspace }}/device-tree
+      OUT_DIR: ${{ github.workspace }}/src/out
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+
+      # TWRP manifest configuration (preferred when present)
+      TWRP_MANIFEST: ${{ matrix.CONFIG.TWRP.Manifest }}
+      TWRP_BRANCH: ${{ matrix.CONFIG.TWRP.Branch }}
+
+      # OrangeFox sync configuration (fallback)
+      OF_SYNC_REPO: ${{ matrix.CONFIG.OrangeFox.Repo }}
+      OF_SYNC_BRANCH: ${{ matrix.CONFIG.OrangeFox.Branch }}
+
+      # Device tree configuration
+      DEVICE_REPO: ${{ matrix.CONFIG.Device.Repo }}
+      DEVICE_BRANCH: ${{ matrix.CONFIG.Device.Branch }}
+      DEVICE_LOCATION: ${{ matrix.CONFIG.Device.Location }}
+      DEVICE_SOURCE_LOCATION: ${{ matrix.CONFIG.Device.SourceLocation }}
+      DEVICE_NAME: ${{ matrix.CONFIG.Device.DeviceName }}
+      DEVICE_MAKEFILE: ${{ matrix.CONFIG.Device.Makefile }}
+      # 生成 <partition>image 的目标，recovery / boot / vendorboot 等
+      DEVICE_BOOT_PARTITION: ${{ matrix.CONFIG.Device.BootPartition }}
+      DEVICE_PATCH_SCRIPT: ${{ matrix.CONFIG.Device.PatchScript }}
+      # 可选：指定 lunch 目标（如 twrp_xaga-bp2a-eng）。为空时按内置列表逐个尝试
+      DEVICE_LUNCH_TARGET: ${{ matrix.CONFIG.Device.LunchTarget }}
+      # 可选：强制改写 BOARD_SHIPPING_API_LEVEL（仅个别设备树需要，如 SM8850 树）
+      DEVICE_BOARD_SHIPPING_API_LEVEL: ${{ matrix.CONFIG.Device.BoardShippingApiLevel }}
+      # 可选：设备相关的修复开关，逗号分隔
+      #   prop_versions      prop.default 版本属性覆盖（依赖 BOARD_RECOVERY_BUILD_PROP_VERSION_*）
+      #   qti_vintf_keymint  补 QTI KeyMint 的 vintf manifest fragment
+      #   mtp_adb_guard      修 init.recovery.usb.rc 的 mtp,adb 分支并加兜底 service
+      DEVICE_EXTRA_FIXES: ${{ matrix.CONFIG.Device.ExtraFixes }}
+    steps:
+      # Build job 没有 checkout，导致 scripts/ 和 vintf/ 不存在（上一轮 exit 127）。
+      # 只检出本仓库的构建脚本，源码仍由 repo sync 独立拉取。
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: ♈ Free disk space and add swap
+        run: |
+          # 不切 LVM build 卷：maximize-build-space 会把 root 压到只剩几百 KB，
+          # 导致 apt-get update 写 /var/lib/apt/lists 时报 No space left on device。
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean || true
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          # AOSP16 的 soong_build 加载全量模块图峰值 >24G，16G RAM 必须配大 swap；
+          # 磁盘靠后面的 Reclaim disk 步骤删 .repo/.git 腾出来
+          sudo fallocate -l 16G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: ♉ Prepare the build environment
+        timeout-minutes: 25
+        run: |
+          # Ubuntu 24.04 的 needrestart 会在 apt 结束后弹交互菜单，非 TTY 环境下会一直挂住
+          export DEBIAN_FRONTEND=noninteractive
+          export NEEDRESTART_MODE=a
+          export NEEDRESTART_SUSPEND=1
+          sudo -E apt-get update -y
+          sudo -E apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            -o Acquire::Retries=3 \
+            git-core gnupg flex bison build-essential zip unzip curl \
+            zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 \
+            libncurses-dev libx11-dev libgl1-mesa-dev libxml2-utils \
+            xsltproc fontconfig python3 python3-pip bc rsync ccache \
+            libssl-dev lz4 zstd || true
+          if ! command -v repo >/dev/null 2>&1; then
+            sudo curl -fsSL --max-time 180 --retry 3 \
+              https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+            sudo chmod a+x /usr/local/bin/repo
+          fi
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor }}@users.noreply.github.com"
+          git config --global --add safe.directory '*'
+          # ccache 上限控制在 3G，避免挤占 GitHub 仓库 10G 的缓存总额
+          ccache -M 3G
+          ccache -z >/dev/null 2>&1 || true
+          repo --version 2>&1 | head -2
+          df -h /
+
+      - name: Restore build cache
+        uses: actions/cache@v4
+        with:
+          # 三部分各自收益：
+          #   ccache        -> C/C++ 对象复用，命中率最高，省 30-50 分钟
+          #   out/soong     -> soong 模块图，跳过 8-10 分钟分析和 24G 内存峰值
+          #   out/host      -> 宿主工具（go/rust/clang），省 15 分钟左右
+          path: |
+            ${{ env.CCACHE_DIR }}
+            ${{ env.SRC_ROOT }}/out/soong
+            ${{ env.SRC_ROOT }}/out/host
+          key: twrp-${{ env.DEVICE_NAME }}-${{ github.sha }}
+          restore-keys: |
+            twrp-${{ env.DEVICE_NAME }}-
+          # 默认 save-always=false：job 一失败就完全不写缓存。
+          # 我们的构建经常在最后阶段报错，而前面几十分钟的编译成果应当保留，
+          # 否则每轮都从零开始，越调越慢。
+          save-always: true
+
+      - name: ♊ Sync source
+        timeout-minutes: 60
+        run: |
+          mkdir -p "$SRC_ROOT"
+          cd "$SRC_ROOT"
+          if [ -n "$TWRP_MANIFEST" ]; then
+            echo "==> TWRP manifest: $TWRP_MANIFEST ($TWRP_BRANCH)"
+            repo init -u "$TWRP_MANIFEST" -b "$TWRP_BRANCH" --depth=1
+            (while true; do echo "Syncing source... $(df -h / | tail -1)"; sleep 120; done) &
+            TIP_PID=$!
+            # sync 是网络 IO 密集型，但 googlesource 对高并发会返回 502
+            # （实测 -j16 出现 15 个 project fetch 失败），降到 8 并加自动重试。
+            SYNC_OK=0
+            for attempt in 1 2 3; do
+              if repo sync -c --no-tags --no-clone-bundle --force-sync -j8; then
+                SYNC_OK=1; break
+              fi
+              echo "::warning::repo sync attempt $attempt failed, retrying in 15s"
+              sleep 15
+            done
+            kill $TIP_PID 2>/dev/null || true
+            if [ "$SYNC_OK" != "1" ]; then
+              echo "::error::repo sync failed after 3 attempts"; exit 1
+            fi
+          else
+            echo "==> OrangeFox sync: $OF_SYNC_REPO ($OF_SYNC_BRANCH)"
+            git clone --depth=1 "$OF_SYNC_REPO" "$WORKSPACE/of-sync"
+            cd "$WORKSPACE/of-sync"
+            ./orangefox_sync.sh --branch "$OF_SYNC_BRANCH" --path "$SRC_ROOT"
+          fi
+          df -h "$SRC_ROOT" /
+
+      - name: ♋ Place device trees and kernel
+        run: |
+          if [ -n "$TWRP_MANIFEST" ]; then
+            rm -rf "$TREE_ROOT"
+            git clone --depth=1 -b "$DEVICE_BRANCH" "$DEVICE_REPO" "$TREE_ROOT"
+            SRC_SUB="${DEVICE_SOURCE_LOCATION:-$DEVICE_LOCATION}"
+            mkdir -p "$SRC_ROOT/$DEVICE_LOCATION"
+            rsync -a --delete "$TREE_ROOT/$SRC_SUB/" "$SRC_ROOT/$DEVICE_LOCATION/"
+            ls -l "$SRC_ROOT/$DEVICE_LOCATION" | head -30
+          else
+            mkdir -p "$SRC_ROOT/$(dirname "$DEVICE_LOCATION")"
+            git clone --recursive --depth=1 -j$(nproc) --branch "$DEVICE_BRANCH" \
+              "$DEVICE_REPO" "$SRC_ROOT/$DEVICE_LOCATION"
+          fi
+
+      - name: ♌ Reclaim disk (drop VCS metadata)
+        run: |
+          cd "$SRC_ROOT"
+          echo "free before: $(df -h / | awk 'NR==2{print $4}')"
+          du -sh .repo 2>/dev/null || true
+          # 编译只需要 worktree 里的文件，AOSP 官方也支持从 tarball（无 .git）构建。
+          # .repo 占 25-30G，删掉换给 swap 和 out。
+          rm -rf .repo
+          find . -name .git -prune -exec rm -rf {} + 2>/dev/null || true
+          echo "free after:  $(df -h / | awk 'NR==2{print $4}')"
+          df -h /
+
+      - name: ♍ Adapt device tree
+        run: |
+          DEVICE_DIR="$SRC_ROOT/$DEVICE_LOCATION"
+
+          # 设备相关修复开关（逗号分隔，见 Device.ExtraFixes）
+          has_fix() {
+            case ",${DEVICE_EXTRA_FIXES:-}," in
+              *",$1,"*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # ---- 可选：强制改写 BOARD_SHIPPING_API_LEVEL ----
+          # 仅当配置里显式给了值才动，普通设备树（如 xaga = 31）保持原值。
+          # AOSP16 的 sepolicy 属性按 board API 分支声明，个别树写的是整数 SDK 形式
+          # （如 36），需要改写成与 release 对齐的 board API（202404）。
+          # 注意不能用 202504：ap2a/bp2a release 的 RELEASE_BOARD_API_LEVEL 是 202404，
+          # build.prop 会校验 ro.board.api_level(202404) >= ro.board.first_api_level。
+          if [ -n "${DEVICE_BOARD_SHIPPING_API_LEVEL:-}" ] && [ -f "$DEVICE_DIR/BoardConfig.mk" ]; then
+            if grep -q '^BOARD_SHIPPING_API_LEVEL := ' "$DEVICE_DIR/BoardConfig.mk"; then
+              sed -i "s/^BOARD_SHIPPING_API_LEVEL := .*/BOARD_SHIPPING_API_LEVEL := ${DEVICE_BOARD_SHIPPING_API_LEVEL}/" \
+                "$DEVICE_DIR/BoardConfig.mk"
+              echo "[fix] BOARD_SHIPPING_API_LEVEL -> $DEVICE_BOARD_SHIPPING_API_LEVEL"
+            else
+              printf '\nBOARD_SHIPPING_API_LEVEL := %s\n' "$DEVICE_BOARD_SHIPPING_API_LEVEL" >> "$DEVICE_DIR/BoardConfig.mk"
+              echo "[fix] added BOARD_SHIPPING_API_LEVEL := $DEVICE_BOARD_SHIPPING_API_LEVEL"
+            fi
+            grep -nE 'BOARD_SHIPPING_API_LEVEL' "$DEVICE_DIR/BoardConfig.mk" || true
+          else
+            echo "[skip] BOARD_SHIPPING_API_LEVEL override not configured"
+          fi
+          # TWRP-Test 新增的 vendor/hal_hwcrypto_default.te 依赖 hal_hwcrypto_client/server 属性，
+          # 而这两个属性由 hal_attribute(hwcrypto) 在 public/private attributes 中按 board API
+          # 分支声明（starting_at/until 202504 互斥），当前 ap2a release 下两处都没展开。
+          # recovery 不跑 hwcrypto HAL，注释掉相关 binder 策略即可，保留域与 allow 规则。
+          HWC="$SRC_ROOT/system/sepolicy/vendor/hal_hwcrypto_default.te"
+          if [ -f "$HWC" ]; then
+            # 该文件引用的 hal_hwcrypto / _client / _server 属性与 hal_hwcrypto_service 类型，
+            # 在 TWRP-Test 里全部挂在 202504 board API 分支上，ap2a release 下未展开：
+            #   vendor policy   -> 属性缺失，checkpolicy 编译失败
+            #   recovery policy -> 已含这些声明，补声明会 Duplicate declaration
+            # 两边矛盾无法通过补声明解决。该域只服务 trusty hwcrypto HAL（recovery 不跑），
+            # 且 vendor 侧仅 file_contexts 一行引用它，直接整体移出构建。
+            rm -f "$HWC"
+            FC="$SRC_ROOT/system/sepolicy/vendor/file_contexts"
+            if [ -f "$FC" ]; then
+              sed -i '/hwcrypto/d' "$FC"
+            fi
+            echo "[fix] removed hal_hwcrypto_default.te and its file_contexts entry"
+          fi
+          # ramdisk 打包用 rsync 把 out/<dev>/root 同步到 recovery，
+          # 而 root/odm/{bin,etc,firmware,lib64} 是指向分区挂载点的 symlink；
+          # 设备树用 PRODUCT_COPY_FILES 把 prebuilt/odm 装到 recovery/root/odm，
+          # 目标目录非空，rsync 无法用 symlink 覆盖，报
+          #   could not make way for new symlink / cannot delete non-empty directory
+          # Makefile 里的 recovery_root_overlay_paths 只清理源码树 recovery/root 下的
+          # overlay，覆盖不到 PRODUCT_COPY_FILES，所以给 rsync 加排除，
+          # 让 recovery/root/odm 保留 prebuilt 的实体文件（/odm/... 仍可访问）。
+          # 只有设备树确实自带 prebuilt/odm 时才需要（xaga 等树没有，直接跳过）。
+          MK="$SRC_ROOT/build/make/core/Makefile"
+          if [ -d "$DEVICE_DIR/prebuilt/odm" ] && [ -f "$MK" ] && ! grep -q -- '--exclude=/root/odm' "$MK"; then
+            # 注意锚点：该 rsync 的传输根是 root/ 的父目录，路径带 root/ 前缀，
+            # 现有排除项也是 --exclude=/root/sepolicy 这种写法。
+            # 写成 --exclude=/odm 不会生效。
+            sed -i 's|rsync -a --exclude=sdcard |rsync -a --exclude=/root/odm --exclude=sdcard |' "$MK"
+            echo "[fix] excluded /root/odm from recovery ramdisk rsync"
+          else
+            echo "[skip] /root/odm rsync exclusion (device tree has no prebuilt/odm)"
+          fi
+          if [ -f "$DEVICE_DIR/device.mk" ]; then
+            cd "$DEVICE_DIR"
+            # AOSP16 的 prebuilts/module_sdk/CrashRecovery 要求 product 显式声明
+            # com.android.crashrecovery:service-crashrecovery，否则 soong 生成 ninja 时：
+            #   [service-crashrecovery] in contents must also be declared in PRODUCT_APEX_SYSTEM_SERVER_JARS
+            if ! grep -q 'com.android.crashrecovery:service-crashrecovery' device.mk; then
+              printf '\n# ___ Soong fix: CrashRecovery APEX system server jar (AOSP16)\nPRODUCT_APEX_SYSTEM_SERVER_JARS += com.android.crashrecovery:service-crashrecovery\n' >> device.mk
+              echo "[fix] added PRODUCT_APEX_SYSTEM_SERVER_JARS for CrashRecovery"
+            else
+              echo "[ok] CrashRecovery APEX jar already declared"
+            fi
+            grep -nE 'PRODUCT_SHIPPING_API_LEVEL|PRODUCT_APEX_SYSTEM_SERVER_JARS' device.mk || true
+          fi
+          # ---- 两个源码级修复（等价于 MissMyTime 的 patch，改为就地精确替换）----
+          # TWRP-Test 的 vold 是自建 fork，与 AOSP 原版上下文不同，直接打 patch 会冲突。
+          # 其 fork 已在 Connect() 等 AIDL 服务 30 秒，但没校验拿到的配置是否有效。
+          cd "$SRC_ROOT"
+          python3 -c '
+          import os, re, sys
+          p = "system/vold/Weaver1.cpp"
+          if not os.path.exists(p):
+              print("::warning::Weaver1.cpp not found, skip weaver retry patch"); sys.exit(0)
+          s = open(p).read()
+          if "attempt < 80" in s:
+              print("[ok] vold Weaver retry already present"); sys.exit(0)
+          pat = re.compile(r"(if \(mAidlDevice != nullptr\) \{\n)\t\tauto r = mAidlDevice->getConfig\(&aidlConfig\);\n\t\tif \(r\.isOk\(\)\) \{\n\t\t\tGottenConfig = true;\n\t\t\treturn true;\n\t\t\}\n\t\treturn false;", re.M)
+          rep = r"\1\t\tfor (int attempt = 0; attempt < 80; attempt++) {\n\t\t\tauto r = mAidlDevice->getConfig(&aidlConfig);\n\t\t\tif (r.isOk() && aidlConfig.keySize > 0 && aidlConfig.valueSize > 0) {\n\t\t\t\tGottenConfig = true;\n\t\t\t\treturn true;\n\t\t\t}\n\t\t\tusleep(250000);\n\t\t}\n\t\treturn false;"
+          s2, n = pat.subn(rep, s, count=1)
+          if n == 0:
+              # 该 fork 的上下文可能已变化；此修补只影响 weaver 解密重试，缺失不阻塞构建
+              print("::warning::Weaver1.cpp GetConfig pattern not found, skip"); sys.exit(0)
+          open(p, "w").write(s2)
+          print("[fix] vold Weaver GetConfig: 80x250ms retry + non-empty check")
+          '
+          python3 -c '
+          import os, re, sys
+          p = "system/extras/partition_tools/Android.bp"
+          if not os.path.exists(p):
+              print("::warning::partition_tools/Android.bp not found, skip"); sys.exit(0)
+          s = open(p).read()
+          if "cc_binary_host" not in s:
+              print("[ok] partition_tools already target-capable (no cc_binary_host)"); sys.exit(0)
+          pat = re.compile(r"cc_binary_host \{\n(\s*)name: \"(lp\w+)\",")
+          def rep(m):
+              ind, name = m.group(1), m.group(2)
+              return "cc_binary {\n%sname: \"%s\",\n%shost_supported: true," % (ind, name, ind)
+          s2, n = pat.subn(rep, s)
+          if n == 0:
+              print("::warning::partition_tools cc_binary_host pattern not found, skip"); sys.exit(0)
+          open(p, "w").write(s2)
+          print("[fix] partition_tools: %d lp* modules host_supported" % n)
+          '
+          grep -n 'attempt < 80' system/vold/Weaver1.cpp 2>/dev/null || true
+          grep -nB1 'host_supported: true' system/extras/partition_tools/Android.bp 2>/dev/null | head -10 || true
+
+          # ---- 可选修复 1：prop.default 版本属性（QTI/SM8850 等设备树需要）----
+          # 部分设备树用 BOARD_RECOVERY_BUILD_PROP_VERSION_RELEASE /
+          # _SECURITY_PATCH 控制 recovery 的 prop.default，但那是自建 build 才有的变量，
+          # TWRP-Test 的 build 未实现，设置被静默忽略，prop.default 落成远低于设备的
+          # 版本 + 补丁级别，KeyMint 会请求密钥升级，FBE 解密失败。
+          # xaga 这类在 BoardConfig 里直接设置 PLATFORM_VERSION / PLATFORM_SECURITY_PATCH
+          # 的树不需要本修复，默认关闭。
+          if has_fix prop_versions; then
+            bash "$WORKSPACE/scripts/patch_prop_versions.sh" "$SRC_ROOT"
+          else
+            echo "[skip] prop_versions: not enabled for $DEVICE_NAME"
+          fi
+
+          # ---- 可选修复 2：QTI KeyMint 的 vintf manifest fragment ----
+          # servicemanager 在 recovery 下用 VintfObjectRecovery，只读
+          # /system/etc/vintf/manifest.xml 并自动合并 /system/etc/vintf/manifest/*.xml。
+          # 若设备树的 manifest.xml 缺少 KeyMint / Weaver / Gatekeeper 声明，
+          # vendor.keymint 会注册失败并重启，metadata 解密随之失败。
+          # 该 fragment 是 QTI keymint 服务（IKeyMintDevice/default）专用的，
+          # MTK（xaga，beanpod keymint）等设备树自带 fragment，不要套用。
+          if has_fix qti_vintf_keymint; then
+            mkdir -p "$DEVICE_DIR/prebuilt/system/etc/vintf/manifest"
+            cp "$WORKSPACE/vintf/android.hardware.security.keymint-qti.xml" \
+               "$DEVICE_DIR/prebuilt/system/etc/vintf/manifest/"
+            bash "$WORKSPACE/scripts/patch_device_mk.sh" "$DEVICE_DIR/device.mk"
+          else
+            echo "[skip] qti_vintf_keymint: not enabled for $DEVICE_NAME"
+          fi
+
+          # ---- 可选修复 3：mtp,adb 分支踢掉 ADB 的问题 ----
+          # 部分设备树的 init.recovery.usb.rc 里 mtp,adb 分支只拆不建，重建 handler 又
+          # 要求 sys.usb.ffs.mtp.ready=1；若镜像里没有进程置该值，UDC 被置 none 后
+          # 永不重建，ADB 断开且不自愈。修法：松开重建条件 + 追加 oneshot 兜底。
+          # 仅对存在该写法的设备树生效，脚本自身也会做模式校验后跳过。
+          if has_fix mtp_adb_guard; then
+            RC="$DEVICE_DIR/recovery/root/init.recovery.usb.rc"
+            bash "$WORKSPACE/scripts/patch_usb_rc.sh" "$RC"
+            if grep -q 'TWRP_MTP_ADB_FIX' "$RC"; then
+              install -D -m 0755 "$WORKSPACE/scripts/mtp-adb-guard.sh" \
+                       "$DEVICE_DIR/recovery/root/system/bin/mtp-adb-guard.sh"
+            fi
+          else
+            echo "[skip] mtp_adb_guard: not enabled for $DEVICE_NAME"
+          fi
+
+          cd "$SRC_ROOT"
+          if [ -n "$DEVICE_PATCH_SCRIPT" ] && [ -f "$TREE_ROOT/$DEVICE_PATCH_SCRIPT" ]; then
+            cd "$SRC_ROOT"
+            bash "$TREE_ROOT/$DEVICE_PATCH_SCRIPT" "$SRC_ROOT" "$DEVICE_NAME"
+          else
+            echo "No patch script for $DEVICE_NAME, skipping."
+          fi
+
+      - name: ♎ Build it
+        timeout-minutes: 330
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set +e
+          df -h "$SRC_ROOT" || true
+          # 内存吃紧时更积极地换出，降低 OOM killer 直接杀进程的概率
+          sudo sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
+          # 启用 ccache：命中后可跳过大量重复的 C/C++ 编译
+          export USE_CCACHE=1
+          export CCACHE_EXEC=$(command -v ccache)
+          export CCACHE_DIR="$CCACHE_DIR"
+          # 时间戳变化不应导致缓存失效（缓存跨 run 恢复时 mtime 必然不同）
+          export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime,time_macros"
+          ccache -s 2>/dev/null | head -8 || true
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          # TWRP-Test 改过 frameworks/native 等系统库，libbinder_ndk 等模块的 ABI
+          # 与 prebuilts/abi-dumps 里的官方 dump 不符，会触发 header-abi-diff 失败。
+          # AOSP 官方提供该开关跳过 ABI 兼容性校验。
+          export SKIP_ABI_CHECKS=true
+          SELECTED=""
+          # 优先用配置里显式的 lunch 目标（如 twrp_xaga-bp2a-eng），否则按列表逐个尝试。
+          # TWRP 16 的 release 是 bp2a，先试 bp2a 再退回 ap2a，兼容旧设备树。
+          for variant in "${DEVICE_LUNCH_TARGET:-}" "${DEVICE_MAKEFILE}-bp2a-eng" "${DEVICE_MAKEFILE}-ap2a-eng" "${DEVICE_MAKEFILE}-ap1a-eng" "${DEVICE_MAKEFILE}-eng" "${DEVICE_MAKEFILE}-userdebug"; do
+            [ -n "$variant" ] || continue
+            echo "==> Trying lunch $variant"
+            TARGET_PRODUCT=""
+            lunch "$variant"
+            if [ -n "$TARGET_PRODUCT" ]; then
+              SELECTED="$variant"
+              echo "==> lunch OK: $SELECTED"
+              break
+            fi
+          done
+          if [ -z "$SELECTED" ]; then
+            echo "ERROR: no usable lunch target for $DEVICE_MAKEFILE"
+            exit 1
+          fi
+          (while true; do echo "$(date +%T) building ${DEVICE_BOOT_PARTITION}image..."; free -h; df -h / | tail -1; sleep 120; done) &
+          TIP_PID=$!
+          # 16GB runner 用默认并行度会在 ninja 阶段触发 OOM（runner 收到 terminated 信号后被回收），
+          # 但 soong 分析过后内存会释放大半（实测 swap 仅用 742Mi），-j4 可用。
+          # -j2 时实测约 100 目标/分钟，25273 个目标会贴近 6 小时上限，-j4 留出余量。
+          m ${DEVICE_BOOT_PARTITION}image -j4
+          RET=$?
+          kill $TIP_PID 2>/dev/null
+          echo "=== ccache stats ==="
+          ccache -s 2>/dev/null | head -12 || true
+          if [ $RET -ne 0 ]; then
+            echo "=== kernel OOM / shutdown messages ==="
+            sudo dmesg 2>/dev/null | tail -30 || true
+            free -h || true
+            df -h / || true
+          fi
+          exit $RET
+
+      - name: ♏ Take the build
+        if: always()
+        run: |
+          OUT="$OUT_DIR/target/product/$DEVICE_NAME"
+          echo "==> Output: $OUT"
+          ls -lh "$OUT"/*.img 2>/dev/null || true
+          # vendor_boot 设备（BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT）产出
+          # vendor_boot.img；老设备才是 recovery.img。
+          for img in recovery vendor_boot boot; do
+            if [ -f "$OUT/$img.img" ]; then
+              cp "$OUT/$img.img" "$OUT/$img-$DEVICE_NAME-$BUILD_DATE.img"
+              ls -lh "$OUT/$img-$DEVICE_NAME-$BUILD_DATE.img"
+            fi
+          done
+          df -h / || true
+
+      - name: ♐ Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-${{ env.DEVICE_NAME }}-${{ env.BUILD_DATE }}
+          if-no-files-found: warn
+          retention-days: 30
+          path: |
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/recovery*.img
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/vendor_boot*.img
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/boot*.img
+
+      - name: ♑ Create GitHub Release
+        if: success()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.BUILD_DATE }}.${{ github.run_number }}
+          name: ${{ env.DEVICE_NAME }}-${{ env.BUILD_DATE }}
+          files: |
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/recovery*.img
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/vendor_boot*.img
+            ${{ env.OUT_DIR }}/target/product/${{ env.DEVICE_NAME }}/boot*.img
+          generate_release_notes: true
