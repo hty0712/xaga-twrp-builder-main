@@ -1,6 +1,6 @@
 # xaga TWRP builder
 
-基于 [UnicomAndroid/kerneler](https://github.com/UnicomAndroid/kerneler) 的 TWRP 构建流程，
+基于 [wjy1065676928/myron-twrp-builder](https://github.com/wjy1065676928/myron-twrp-builder) 的 TWRP 构建流程，
 为 Redmi Note 11T Pro / 11T Pro+ (**xaga**) 编译 [TWRP-Test](https://github.com/TWRP-Test) 的
 `twrp-16.0`（LVGL 新 UI）recovery。本仓库由 myron（SM8850）版本移植而来。
 
