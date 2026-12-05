@@ -190,9 +190,26 @@ jobs:
           if [ -n "$TWRP_MANIFEST" ]; then
             rm -rf "$TREE_ROOT"
             git clone --depth=1 -b "$DEVICE_BRANCH" "$DEVICE_REPO" "$TREE_ROOT"
-            SRC_SUB="${DEVICE_SOURCE_LOCATION:-$DEVICE_LOCATION}"
+            # SourceLocation = 设备树在仓库内的子目录；"." 或留空表示仓库根目录本身就是设备树。
+            # xaga_twrp16 这类树根目录直接放 BoardConfig.mk / device.mk，
+            # 若仍写成 device/xiaomi/xaga，rsync 会因源目录不存在而报
+            #   change_dir ... failed: No such file or directory (code 23)
+            SRC_SUB="${DEVICE_SOURCE_LOCATION:-.}"
+            if [ ! -d "$TREE_ROOT/$SRC_SUB" ]; then
+              echo "::warning::'$SRC_SUB' not found in $DEVICE_REPO, falling back to repo root"
+              SRC_SUB="."
+            fi
+            # 设备树根必须有 BoardConfig.mk（或旧式 AndroidBoard.mk），
+            # 否则先在这里失败并打印目录内容，比让 rsync 静默拉空目录好定位。
+            if [ ! -f "$TREE_ROOT/$SRC_SUB/BoardConfig.mk" ] && \
+               [ ! -f "$TREE_ROOT/$SRC_SUB/AndroidBoard.mk" ]; then
+              echo "::error::no BoardConfig.mk under '$SRC_SUB' in $DEVICE_REPO"
+              ls -la "$TREE_ROOT" "$TREE_ROOT/$SRC_SUB" 2>/dev/null || true
+              exit 1
+            fi
             mkdir -p "$SRC_ROOT/$DEVICE_LOCATION"
-            rsync -a --delete "$TREE_ROOT/$SRC_SUB/" "$SRC_ROOT/$DEVICE_LOCATION/"
+            # --exclude=.git：后面 Reclaim disk 会删掉全部 .git，没必要先拷一遍
+            rsync -a --delete --exclude=.git "$TREE_ROOT/$SRC_SUB/" "$SRC_ROOT/$DEVICE_LOCATION/"
             ls -l "$SRC_ROOT/$DEVICE_LOCATION" | head -30
           else
             mkdir -p "$SRC_ROOT/$(dirname "$DEVICE_LOCATION")"

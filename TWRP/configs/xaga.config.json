@@ -8,7 +8,7 @@
             "Repo": "https://github.com/hty0712/xaga_twrp16",
             "Branch": "16",
             "Location": "device/xiaomi/xaga",
-            "SourceLocation": "device/xiaomi/xaga",
+            "SourceLocation": ".",
             "DeviceName": "xaga",
             "Makefile": "twrp_xaga",
             "LunchTarget": "twrp_xaga-bp2a-eng",

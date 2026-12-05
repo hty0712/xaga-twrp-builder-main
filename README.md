@@ -27,7 +27,7 @@
   "Repo": "https://github.com/hty0712/xaga_twrp16",
   "Branch": "16",
   "Location": "device/xiaomi/xaga",
-  "SourceLocation": "device/xiaomi/xaga",
+  "SourceLocation": ".",
   "DeviceName": "xaga",
   "Makefile": "twrp_xaga",
   "LunchTarget": "twrp_xaga-bp2a-eng",
@@ -41,7 +41,7 @@
 | 字段 | 说明 |
 | --- | --- |
 | `Location` | 设备树在源码树中的放置路径 |
-| `SourceLocation` | 仓库内的子目录（整仓即设备树时与 `Location` 相同） |
+| `SourceLocation` | 设备树在仓库内的子目录；仓库根目录即设备树时写 `"."`（xaga_twrp16 属于这类） |
 | `LunchTarget` | 显式 lunch 目标；留空则按内置列表依次尝试 |
 | `BootPartition` | 生成 `<partition>image`，如 `recovery` / `vendorboot` |
 | `PatchScript` | 设备树自带的额外补丁脚本（相对设备树根） |
