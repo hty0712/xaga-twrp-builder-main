@@ -94,12 +94,41 @@ jobs:
           sudo apt-get clean || true
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
-          # AOSP16 的 soong_build 加载全量模块图峰值 >24G，16G RAM 必须配大 swap；
-          # 磁盘靠后面的 Reclaim disk 步骤删 .repo/.git 腾出来
-          sudo fallocate -l 16G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+
+          # 实测（run 128476604993）AOSP16 的 soong_build 分析阶段把
+          # 15.6G RAM + 16G swap 全吃光后，runner 收到 shutdown signal 被平台回收。
+          # 峰值需求 >28G，只靠磁盘 swap 顶不住，而且磁盘只剩 36G（out/ 还要 20G+），
+          # 所以改成"压缩 swap + 小一点的文件 swap"：
+          #   zram（zstd）冷页压缩比通常 2-4x，等于额外拿到 10G+ 可用内存，且不占磁盘
+          #   文件 swap 缩到 12G，把磁盘余量留给 out/
+          SWAPFILE_SIZE=12G
+          sudo fallocate -l $SWAPFILE_SIZE /swapfile 2>/dev/null || \
+            sudo dd if=/dev/zero of=/swapfile bs=1M count=12288 status=none
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile >/dev/null
           sudo swapon /swapfile
+
+          # zram：优先级高于文件 swap，热/冷页优先压缩进内存而不是落盘。
+          # 失败不影响构建，只是回到"仅文件 swap"的旧状态。
+          if command -v zramctl >/dev/null 2>&1 && sudo modprobe zram 2>/dev/null; then
+            ZDEV=$(sudo zramctl --find --size 24G --algorithm zstd 2>/dev/null || \
+                   sudo zramctl --find --size 24G 2>/dev/null || true)
+            if [ -n "$ZDEV" ]; then
+              if sudo mkswap "$ZDEV" >/dev/null 2>&1 && sudo swapon --priority 100 "$ZDEV"; then
+                echo "[ok] zram swap enabled on $ZDEV"
+              else
+                echo "::warning::zram swap setup failed on $ZDEV"
+              fi
+            else
+              echo "::warning::zramctl could not create a zram device, using file swap only"
+            fi
+          else
+            echo "::warning::zram module unavailable, using file swap only"
+          fi
+
+          # 内存紧张时更积极地换出（同时作用于 soong 分析阶段和 ninja 编译阶段）
+          sudo sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
+          sudo swapon --show || true
           free -h
           df -h /
 
@@ -445,7 +474,16 @@ jobs:
             echo "ERROR: no usable lunch target for $DEVICE_MAKEFILE"
             exit 1
           fi
-          (while true; do echo "$(date +%T) building ${DEVICE_BOOT_PARTITION}image..."; free -h; df -h / | tail -1; sleep 120; done) &
+          # 监控里带上内存 top 进程：soong_build / ckati / clang 谁是内存大户一目了然。
+          # 上一轮就是 soong_build 在分析阶段吃满 RAM+swap 后 runner 被平台回收，
+          # 而 free -h 只能看到总量，看不到元凶。
+          (while true; do
+             echo "$(date +%T) building ${DEVICE_BOOT_PARTITION}image..."
+             free -h
+             df -h / | tail -1
+             ps -eo rss,pid,comm --sort=-rss --no-headers 2>/dev/null | head -5 | awk '{printf "  %6.0fMB %s\n", $1/1024, $3}'
+             sleep 120
+           done) &
           TIP_PID=$!
           # 16GB runner 用默认并行度会在 ninja 阶段触发 OOM（runner 收到 terminated 信号后被回收），
           # 但 soong 分析过后内存会释放大半（实测 swap 仅用 742Mi），-j4 可用。
@@ -458,6 +496,9 @@ jobs:
           if [ $RET -ne 0 ]; then
             echo "=== kernel OOM / shutdown messages ==="
             sudo dmesg 2>/dev/null | tail -30 || true
+            echo "=== swap chain (file swap + zram) ==="
+            sudo swapon --show || true
+            sudo zramctl 2>/dev/null || true
             free -h || true
             df -h / || true
           fi

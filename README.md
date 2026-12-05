@@ -71,6 +71,26 @@
 - `device.mk` 追加 `PRODUCT_APEX_SYSTEM_SERVER_JARS += com.android.crashrecovery:service-crashrecovery`
 - 仅当设备树自带 `prebuilt/odm` 时，才给 recovery ramdisk 的 rsync 加 `--exclude=/root/odm`
 
+## CI 内存约束
+
+GitHub 托管 runner 只有约 15.6G RAM / 4 核，而 AOSP16 的 `soong_build` 分析
+Android.bp 阶段实测需要 28G 以上。内存打满后平台会直接回收整台 runner，日志表现为：
+
+```
+Got signal: terminated
+##[error]The runner has received a shutdown signal...
+```
+
+所以 `♈ Free disk space and add swap` 步骤会建立两级 swap：
+
+| 类型 | 大小 | 说明 |
+| --- | --- | --- |
+| zram（zstd，优先级 100） | 24G | 压缩页放内存，冷页压缩比 2-4x，不占磁盘；模块不可用时自动跳过 |
+| `/swapfile`（优先级默认） | 12G | 兜底；比原来 16G 小，给 `out/` 留出磁盘余量 |
+
+`♎ Build it` 每 2 分钟打印 `free -h` + 内存占用前 5 的进程，失败时额外打印
+`swapon --show` / `zramctl` / `dmesg`，便于确认是 soong 分析还是 ninja 编译阶段顶不住。
+
 ## 刷入
 
 `vendor_boot.img` 只含 recovery ramdisk，内核仍由 ROM 的 `boot.img` 提供，
